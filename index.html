@@ -1,0 +1,238 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BTC Scalper Pro</title>
+<style>
+body{background:#10151e;color:#e4eaf3;font:14px system-ui;margin:12px}
+canvas{width:100%;height:420px;background:#141c28;border-radius:8px}
+button,select{background:#243348;color:white;padding:9px;border:1px solid #526078;border-radius:6px}
+#votes{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+#votes div{background:#1c2635;padding:10px;border-radius:6px}
+small{color:#aab8cc}
+h1{font-size:32px;margin:10px 0}
+</style>
+</head>
+<body>
+<h2>BTC SCALPER PRO</h2>
+<small>BTC/USD | 15 SECOND CANDLES</small>
+<h1 id="price">Connecting...</h1>
+<p id="status">Connecting to Coinbase</p>
+<label>Confirmation:
+<select id="threshold">
+<option>8</option>
+<option selected>9</option>
+<option>10</option>
+<option>11</option>
+<option>12</option>
+</select> / 12</label>
+<button onclick="connect()">Reconnect</button>
+<h3 id="signal">Waiting for data</h3>
+<canvas id="chart"></canvas>
+<p><small>Green: Demand | Red: Supply</small></p>
+<p id="log"></p>
+<h3>12 Indicator Dashboard</h3>
+<div id="votes"></div>
+<p><small>Experimental signals. No automatic orders. Allow 60 completed candles for warmup. Keep this page open.</small></p>
+<script>
+let bars=[],cur=null,ws,zones=[],marks=[],last='',connected=false,lastTrade=0;
+const $=id=>document.getElementById(id);
+const ema=(a,n)=>a.reduce((p,v,i)=>i?p+(v-p)*2/(n+1):v,0);
+const avg=a=>a.reduce((s,x)=>s+x,0)/a.length;
+const tail=(a,n)=>a.slice(-n);
+const sg=x=>x>0?1:x<0?-1:0;
+
+function connect(){
+if(ws){ws.onclose=null;ws.close()}
+connected=false;
+$('status').textContent='Connecting to Coinbase...';
+ws=new WebSocket('wss://ws-feed.exchange.coinbase.com');
+ws.onopen=()=>{
+ws.send(JSON.stringify({
+type:'subscribe',
+product_ids:['BTC-USD'],
+channels:['matches','heartbeat']
+}));
+connected=true;
+$('status').textContent='Connected - waiting for trades';
+};
+ws.onclose=()=>{
+connected=false;
+$('status').textContent='Disconnected - tap Reconnect';
+};
+ws.onerror=()=>{
+$('status').textContent='Feed error - check connection';
+};
+ws.onmessage=e=>{
+let m=JSON.parse(e.data);
+if(m.type!=='match')return;
+let p=+m.price,v=+m.size;
+let t=Math.floor(Date.parse(m.time)/15000)*15000;
+if(!Number.isFinite(t)||!Number.isFinite(p))return;
+lastTrade=Date.now();
+if(cur&&t<cur.t)return;
+if(!cur||t>cur.t){
+if(cur){
+bars.push(cur);
+if(bars.length>600)bars.shift();
+evaluate();
+}
+cur={t,o:p,h:p,l:p,c:p,v:0,b:0};
+}
+cur.h=Math.max(cur.h,p);
+cur.l=Math.min(cur.l,p);
+cur.c=p;
+cur.v+=v;
+cur.b+=m.side==='sell'?v:-v;
+$('price').textContent=p.toLocaleString('en-US',{style:'currency',currency:'USD'});
+$('status').textContent='LIVE - Coinbase BTC/USD';
+};
+}
+
+function evaluate(){
+let a=bars,c=a.map(x=>x.c),n=a.length,k=a[n-1];
+zones=zones.filter(z=>z.type==='D'?k.c>=z.lo:k.c<=z.hi);
+if(n>=5){
+let p=a[n-3],w=a.slice(-5);
+if(p.l===Math.min(...w.map(x=>x.l)))
+zones.push({type:'D',lo:p.l,hi:Math.max(p.o,p.c),t:p.t});
+if(p.h===Math.max(...w.map(x=>x.h)))
+zones.push({type:'S',lo:Math.min(p.o,p.c),hi:p.h,t:p.t});
+zones=zones.slice(-16);
+}
+if(n<60){
+$('signal').textContent=`Warming up: ${n}/60 candles`;
+return;
+}
+let d=c.slice(1).map((x,i)=>x-c[i]);
+let g=avg(tail(d,14).map(x=>Math.max(x,0)));
+let l=avg(tail(d,14).map(x=>Math.max(-x,0)));
+let r=g+l?100*g/(g+l):50;
+let win=tail(a,14);
+let hi=Math.max(...win.map(x=>x.h));
+let lo=Math.min(...win.map(x=>x.l));
+let st=hi===lo?50:100*(k.c-lo)/(hi-lo);
+let m=ema(c,12)-ema(c,26);
+let mac=c.map((_,i)=>ema(c.slice(0,i+1),12)-ema(c.slice(0,i+1),26));
+let tp=tail(a,20).map(x=>(x.h+x.l+x.c)/3);
+let mean=avg(tp);
+let dev=avg(tp.map(x=>Math.abs(x-mean)));
+let cci=dev?(tp[tp.length-1]-mean)/(.015*dev):0;
+let vw=tail(a,40);
+let vwap=vw.reduce((s,x)=>s+x.v*(x.h+x.l+x.c)/3,0)/vw.reduce((s,x)=>s+x.v,0);
+let ob=tail(a,15);
+let obv=ob.slice(1).reduce((s,x,i)=>s+sg(x.c-ob[i].c)*x.v,0);
+let mf=tail(a,15),pos=0,neg=0;
+for(let i=1;i<mf.length;i++){
+let x=mf[i],y=mf[i-1];
+let t=(x.h+x.l+x.c)/3;
+let prev=(y.h+y.l+y.c)/3;
+if(t>prev)pos+=t*x.v;
+else if(t<prev)neg+=t*x.v;
+}
+let votes=[
+['EMA 9/21',sg(ema(c,9)-ema(c,21))],
+['EMA 21/50',sg(ema(c,21)-ema(c,50))],
+['RSI 14',sg(r-50)],
+['MACD',sg(m-ema(mac,9))],
+['Stochastic',sg(st-50)],
+['VWAP',sg(k.c-vwap)],
+['Bollinger',sg(k.c-avg(tail(c,20)))],
+['ROC',sg(k.c-c[n-11])],
+['CCI',sg(cci)],
+['OBV',sg(obv)],
+['MFI',sg(pos-neg)],
+['Trade Delta',sg(tail(a,5).reduce((s,x)=>s+x.b,0))]
+];
+let up=votes.filter(x=>x[1]>0).length;
+let dn=votes.filter(x=>x[1]<0).length;
+let th=+$('threshold').value;
+let s=up>=th?'BUY':dn>=th?'SELL':'WAIT';
+$('votes').innerHTML=votes.map(([name,v])=>
+`<div>${name}<br><b style="color:${v>0?'#35d6a0':v<0?'#ff687d':'#aaa'}">${v>0?'BULLISH':v<0?'BEARISH':'NEUTRAL'}</b></div>`).join('');
+$('signal').textContent=`${s} | ${up}/12 Bull | ${dn}/12 Bear`;
+$('signal').style.color=s==='BUY'?'#35d6a0':s==='SELL'?'#ff687d':'#eab308';
+if(s!=='WAIT'&&s!==last){
+marks.push({t:k.t,p:s==='BUY'?k.l:k.h,s});
+marks=marks.slice(-600);
+$('log').textContent=`Last signal: ${s} at $${k.c.toFixed(2)} | ${new Date(k.t+15000).toLocaleTimeString()}`;
+}
+last=s;
+}
+
+function draw(){
+let cv=$('chart');
+let w=cv.clientWidth,h=cv.clientHeight;
+let dpr=devicePixelRatio||1;
+if(cv.width!==Math.round(w*dpr)||cv.height!==Math.round(h*dpr)){
+cv.width=Math.round(w*dpr);
+cv.height=Math.round(h*dpr);
+}
+let g=cv.getContext('2d');
+g.setTransform(dpr,0,0,dpr,0,0);
+g.clearRect(0,0,w,h);
+let a=bars.concat(cur?[cur]:[]).slice(-60);
+if(!a.length){
+g.fillStyle='#aab8cc';
+g.font='14px system-ui';
+g.fillText('Waiting for live Bitcoin trades...',15,40);
+return;
+}
+let min=Math.min(...a.map(x=>x.l));
+let max=Math.max(...a.map(x=>x.h));
+let pad=Math.max((max-min)*.12,1);
+min-=pad;max+=pad;
+let right=w-72;
+let step=right/Math.max(a.length,20);
+let y=p=>15+(max-p)/(max-min)*(h-45);
+let x=i=>(i+.5)*step;
+g.font='10px system-ui';
+for(let i=0;i<6;i++){
+let p=min+(max-min)*i/5,Y=y(p);
+g.strokeStyle='#293546';
+g.beginPath();
+g.moveTo(0,Y);
+g.lineTo(right,Y);
+g.stroke();
+g.fillStyle='#aab8cc';
+g.fillText(p.toFixed(1),right+4,Y);
+}
+for(let z of zones){
+if(z.hi<min||z.lo>max)continue;
+let i=a.findIndex(b=>b.t>=z.t);
+if(i<0)continue;
+g.fillStyle=z.type==='D'?'#20bf8040':'#ff486040';
+g.fillRect(x(i),y(Math.min(max,z.hi)),right-x(i),Math.max(2,y(Math.max(min,z.lo))-y(Math.min(max,z.hi))));
+g.fillStyle=z.type==='D'?'#35d6a0':'#ff687d';
+g.fillText(z.type==='D'?'DEMAND':'SUPPLY',Math.max(x(i),right-48),y(Math.min(max,z.hi))+10);
+}
+a.forEach((b,i)=>{
+let X=x(i);
+let color=b.c>=b.o?'#35d6a0':'#ff687d';
+g.strokeStyle=g.fillStyle=color;
+g.beginPath();
+g.moveTo(X,y(b.h));
+g.lineTo(X,y(b.l));
+g.stroke();
+g.fillRect(X-step*.33,y(Math.max(b.o,b.c)),step*.66,Math.max(1,Math.abs(y(b.o)-y(b.c))));
+if(i%15===0){
+g.fillStyle='#aab8cc';
+g.fillText(new Date(b.t).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'}),X,h-5);
+}
+});
+for(let m of marks){
+let i=a.findIndex(b=>b.t===m.t);
+if(i<0)continue;
+g.fillStyle=m.s==='BUY'?'#35d6a0':'#ff687d';
+g.fillText(m.s==='BUY'?'BUY':'SELL',x(i),y(m.p)+(m.s==='BUY'?14:-7));
+}
+if(connected&&lastTrade&&Date.now()-lastTrade>30000)
+$('status').textContent='STALE - no recent trades';
+}
+setInterval(draw,250);
+connect();
+</script>
+</body>
+</html>
