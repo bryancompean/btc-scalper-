@@ -1,0 +1,309 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BTC Scalper Pro — Polymarket Edition</title>
+<style>
+body{background:#10151e;color:#e4eaf3;font:14px system-ui;margin:12px}
+canvas{width:100%;height:420px;background:#141c28;border-radius:8px}
+button,select{background:#243348;color:white;padding:9px;border:1px solid #526078;border-radius:6px}
+#votes{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+#votes div{background:#1c2635;padding:10px;border-radius:6px}
+small{color:#aab8cc}
+h1{font-size:32px;margin:10px 0}
+</style>
+</head>
+<body>
+<h2>BTC SCALPER PRO — POLYMARKET</h2><small>Build 7 · paper performance</small><p id="bootStatus">Starting script...</p>
+<section style="background:#1c2635;padding:14px;border-radius:8px"><small>POLYMARKET US · BTC 5 MIN · READ ONLY</small><h2 id="pmClock">--:--</h2><p id="pmStatus">Connecting...</p><div style="display:grid;grid-template-columns:1fr 1fr;gap:12px"><div style="color:#35d6a0">UP<h1 id="pmUp">—</h1><small id="pmUpBid"></small></div><div style="color:#ff687d">DOWN<h1 id="pmDown">—</h1><small id="pmDownBid"></small></div></div><p id="pmSpread">Spread: —</p><p id="pmOpen">Coinbase round open: waiting</p><canvas id="pmChart" style="height:160px"></canvas><small>Contract midpoint history · UP green / DOWN red · REST snapshots</small></section>
+<section style="background:#1c2635;padding:14px;border-radius:8px;margin:12px 0"><small>PAPER ONLY · 9/12 · ALL-IN · TP1</small><h1 id="paperBalance"></h1><p id="paperStats"></p><p id="paperPosition"></p><button onclick="paperSettle()">Record verified settlement</button> <button onclick="paperExport()">Export history</button><pre id="paperHistory" style="white-space:pre-wrap"></pre><small id="paperStorage"></small><p><small>Estimated 1% fee per side; quote snapshots, not guaranteed fills. Expired positions require manual verified settlement. No stop loss.</small></p></section><small>BTC/USD | 15 SECOND CANDLES</small>
+<h1 id="price">Connecting...</h1>
+<p id="status">Connecting to Coinbase</p>
+<label>Confirmation:
+<select id="threshold" disabled>
+<option>8</option>
+<option selected>9</option>
+<option>10</option>
+<option>11</option>
+<option>12</option>
+</select> / 12</label>
+<button onclick="connect()">Reconnect</button>
+<h3 id="signal">Waiting for data</h3>
+<canvas id="chart"></canvas>
+<p><small>Green: Demand | Red: Supply · Nearest 2 merged zones per side · Latest signal only</small></p>
+<p id="log"></p><section style="background:#1c2635;padding:12px;border-radius:8px"><h3 style="margin:0">Bitcoin zone targets</h3><p id="tpEntry">Waiting for a new confirmed signal</p><p id="tp1">TP1: —</p><p id="tp2">TP2: —</p><small>Visual price targets only. Fixed at signal close; not contract profit or orders.</small></section>
+<h3>12 Indicator Dashboard</h3>
+<div id="votes"></div>
+<p><small>Experimental signals. No automatic orders. Allow 60 completed candles for warmup. Keep this page open.</small></p>
+<script>
+window.addEventListener('error',function(e){document.getElementById('bootStatus').textContent='Script error: '+e.message;});
+window.addEventListener('unhandledrejection',function(e){document.getElementById('bootStatus').textContent='Request error: '+String(e.reason);});
+</script>
+<script>
+let bars=[],cur=null,ws,zones=[],marks=[],last='',connected=false,lastTrade=0;
+const $=id=>document.getElementById(id);
+let targetSet=null;
+const paperKey='btc-scalper-v7-paper';
+let paper={cash:10,position:null,pending:null,history:[],skipped:0},storageOK=true;
+try{const saved=localStorage.getItem(paperKey);if(saved)paper=JSON.parse(saved);}catch(e){storageOK=false;}
+function paperSave(){try{localStorage.setItem(paperKey,JSON.stringify(paper));}catch(e){storageOK=false;}paperRender();}
+function money(x){return String.fromCharCode(36)+x.toFixed(2);}
+function paperRender(){const p=paper.position,h=paper.history,w=h.filter(x=>x.pnl>0).length,l=h.filter(x=>x.pnl<0).length;
+$('paperBalance').textContent=money(paper.cash)+(p?' cash + open position':'');
+$('paperStats').textContent='Realized P&L '+money(h.reduce((a,x)=>a+x.pnl,0))+' | '+h.length+' closed | '+w+' W / '+l+' L | '+paper.skipped+' skipped';
+$('paperPosition').textContent=p?(p.expired?'Awaiting verified settlement: ':p.hit?'TP1 reached; waiting for exit quote: ':'Open: ')+p.side+' · entry '+p.entry.toFixed(3)+' · TP1 '+p.target.toFixed(2):paper.pending?'Waiting for entry quote':'Flat';
+$('paperHistory').textContent=h.slice(-10).reverse().map(x=>new Date(x.time).toLocaleTimeString()+' '+x.side+' '+x.reason+' '+money(x.pnl)).join('\n');
+$('paperStorage').textContent=storageOK?'Saved on this browser only. Keep one tab open.':'Storage unavailable; history may be lost.';}
+function paperSignal(side,k){if(paper.position||paper.pending||paper.cash<=0||!targetSet?.targets[0]){paper.skipped++;paperSave();return;}paper.pending={side,target:targetSet.targets[0].price,round:Math.floor(Date.now()/300000)*300000,time:Date.now()};paperSave();}
+function paperTick(p){const pos=paper.position;if(pos&&!pos.expired&&Date.now()<pos.round+300000&&(pos.side==='BUY'?p>=pos.target:p<=pos.target)&&!pos.hit){pos.hit=true;paperSave();}}
+function paperClose(exit,reason){const p=paper.position;if(!p)return;const proceeds=p.qty*exit*(reason==='SETTLEMENT'?1:0.99);paper.cash+=proceeds;paper.history.push({time:Date.now(),side:p.side,entry:p.entry,exit,reason,pnl:proceeds-p.stake});paper.position=null;paperSave();}
+function paperQuote(b,a,round){const p=paper.position;if(p){if(p.round===round&&p.hit&&!p.expired)paperClose(p.side==='BUY'?b:1-a,'TP1');return;}
+const q=paper.pending;if(!q)return;if(q.round!==round||Date.now()-q.time>5000||!cur||Date.now()-lastTrade>5000||(q.side==='BUY'?cur.c>=q.target:cur.c<=q.target)){paper.pending=null;paper.skipped++;paperSave();return;}
+const entry=q.side==='BUY'?a:1-b;if(entry<=0||entry>=1)return;const stake=paper.cash;paper.position={...q,entry,stake,qty:stake/(entry*1.01),hit:false,expired:false};paper.cash=0;paper.pending=null;paperSave();}
+function paperClock(){const p=paper.position;if(p&&!p.expired&&Date.now()>=p.round+300000){p.expired=true;paperSave();}if(paper.pending&&Date.now()-paper.pending.time>5000){paper.pending=null;paper.skipped++;paperSave();}}
+function paperSettle(){if(!paper.position?.expired)return;const answer=prompt('Enter verified winning side for expired contract: UP or DOWN. Check official market result first.');if(!answer)return;const v=answer.trim().toUpperCase();if(v!=='UP'&&v!=='DOWN')return;paperClose((v==='UP')===(paper.position.side==='BUY')?1:0,'SETTLEMENT');}
+function paperExport(){const blob=new Blob([JSON.stringify(paper,null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='btc-paper-v7.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);}
+paperRender();setInterval(paperClock,250);
+
+function setTargets(side,k){const buy=side==='BUY',entry=k.c;const candidates=zones.filter(z=>buy?z.type==='S'&&z.lo>entry:z.type==='D'&&z.hi<entry).sort((a,b)=>buy?a.lo-b.lo:b.hi-a.hi);const selected=[];for(const z of candidates){if(selected.some(q=>z.lo<=q.hi&&z.hi>=q.lo))continue;selected.push(z);if(selected.length===2)break;}targetSet={side,entry,t:k.t+15000,targets:selected.map(z=>({price:buy?z.lo:z.hi,hit:false}))};$('tpEntry').textContent=side+' reference: '+entry.toFixed(2);renderTargets();}
+function renderTargets(){for(let i=0;i<2;i++){const el=$('tp'+(i+1)),t=targetSet?.targets[i];el.textContent='TP'+(i+1)+': '+(t?String.fromCharCode(36)+t.price.toFixed(2)+' · '+(t.hit?'REACHED':'Pending'):'No valid zone');el.style.color=t?.hit?'#35d6a0':'#eab308';}}
+function checkTargets(p,time){if(!targetSet||time<targetSet.t)return;for(const t of targetSet.targets){if(targetSet.side==='BUY'?p>=t.price:p<=t.price)t.hit=true;}renderTargets();}
+const ema=(a,n)=>a.reduce((p,v,i)=>i?p+(v-p)*2/(n+1):v,0);
+const avg=a=>a.reduce((s,x)=>s+x,0)/a.length;
+const tail=(a,n)=>a.slice(-n);
+const sg=x=>x>0?1:x<0?-1:0;
+
+function connect(){
+if(ws){ws.onclose=null;ws.close()}
+connected=false;
+$('status').textContent='Connecting to Coinbase...';
+ws=new WebSocket('wss://ws-feed.exchange.coinbase.com');
+ws.onopen=()=>{
+ws.send(JSON.stringify({
+type:'subscribe',
+product_ids:['BTC-USD'],
+channels:['matches','heartbeat']
+}));
+connected=true;
+$('status').textContent='Connected - waiting for trades';
+};
+ws.onclose=()=>{
+connected=false;
+$('status').textContent='Disconnected - tap Reconnect';
+};
+ws.onerror=()=>{
+$('status').textContent='Feed error - check connection';
+};
+ws.onmessage=e=>{
+let m=JSON.parse(e.data);
+if(m.type!=='match')return;
+let p=+m.price,v=+m.size;
+let t=Math.floor(Date.parse(m.time)/15000)*15000;
+if(!Number.isFinite(t)||!Number.isFinite(p))return;
+lastTrade=Date.now();
+if(cur&&t<cur.t)return;
+if(!cur||t>cur.t){
+if(cur){
+bars.push(cur);
+if(bars.length>600)bars.shift();
+evaluate();
+}
+cur={t,o:p,h:p,l:p,c:p,v:0,b:0};
+}
+cur.h=Math.max(cur.h,p);
+cur.l=Math.min(cur.l,p);
+cur.c=p;
+cur.v+=v;
+cur.b+=m.side==='sell'?v:-v;
+checkTargets(p,Date.parse(m.time));paperTick(p);
+$('price').textContent=p.toLocaleString('en-US',{style:'currency',currency:'USD'});
+$('status').textContent='LIVE - Coinbase BTC/USD';
+};
+}
+
+function evaluate(){
+let a=bars,c=a.map(x=>x.c),n=a.length,k=a[n-1];
+zones=zones.filter(z=>z.type==='D'?k.c>=z.lo:k.c<=z.hi);
+if(n>=5){
+let p=a[n-3],w=a.slice(-5);
+if(p.l===Math.min(...w.map(x=>x.l)))
+zones.push({type:'D',lo:p.l,hi:Math.max(p.o,p.c),t:p.t});
+if(p.h===Math.max(...w.map(x=>x.h)))
+zones.push({type:'S',lo:Math.min(p.o,p.c),hi:p.h,t:p.t});
+zones=zones.slice(-16);
+}
+if(n<60){
+$('signal').textContent=`Warming up: ${n}/60 candles`;
+return;
+}
+let d=c.slice(1).map((x,i)=>x-c[i]);
+let g=avg(tail(d,14).map(x=>Math.max(x,0)));
+let l=avg(tail(d,14).map(x=>Math.max(-x,0)));
+let r=g+l?100*g/(g+l):50;
+let win=tail(a,14);
+let hi=Math.max(...win.map(x=>x.h));
+let lo=Math.min(...win.map(x=>x.l));
+let st=hi===lo?50:100*(k.c-lo)/(hi-lo);
+let m=ema(c,12)-ema(c,26);
+let mac=c.map((_,i)=>ema(c.slice(0,i+1),12)-ema(c.slice(0,i+1),26));
+let tp=tail(a,20).map(x=>(x.h+x.l+x.c)/3);
+let mean=avg(tp);
+let dev=avg(tp.map(x=>Math.abs(x-mean)));
+let cci=dev?(tp[tp.length-1]-mean)/(.015*dev):0;
+let vw=tail(a,40);
+let vwap=vw.reduce((s,x)=>s+x.v*(x.h+x.l+x.c)/3,0)/vw.reduce((s,x)=>s+x.v,0);
+let ob=tail(a,15);
+let obv=ob.slice(1).reduce((s,x,i)=>s+sg(x.c-ob[i].c)*x.v,0);
+let mf=tail(a,15),pos=0,neg=0;
+for(let i=1;i<mf.length;i++){
+let x=mf[i],y=mf[i-1];
+let t=(x.h+x.l+x.c)/3;
+let prev=(y.h+y.l+y.c)/3;
+if(t>prev)pos+=t*x.v;
+else if(t<prev)neg+=t*x.v;
+}
+let votes=[
+['EMA 9/21',sg(ema(c,9)-ema(c,21))],
+['EMA 21/50',sg(ema(c,21)-ema(c,50))],
+['RSI 14',sg(r-50)],
+['MACD',sg(m-ema(mac,9))],
+['Stochastic',sg(st-50)],
+['VWAP',sg(k.c-vwap)],
+['Bollinger',sg(k.c-avg(tail(c,20)))],
+['ROC',sg(k.c-c[n-11])],
+['CCI',sg(cci)],
+['OBV',sg(obv)],
+['MFI',sg(pos-neg)],
+['Trade Delta',sg(tail(a,5).reduce((s,x)=>s+x.b,0))]
+];
+let up=votes.filter(x=>x[1]>0).length;
+let dn=votes.filter(x=>x[1]<0).length;
+let th=+$('threshold').value;
+let s=up>=th?'BUY':dn>=th?'SELL':'WAIT';
+$('votes').innerHTML=votes.map(([name,v])=>
+`<div>${name}<br><b style="color:${v>0?'#35d6a0':v<0?'#ff687d':'#aaa'}">${v>0?'BULLISH':v<0?'BEARISH':'NEUTRAL'}</b></div>`).join('');
+$('signal').textContent=`${s} | ${up}/12 Bull | ${dn}/12 Bear`;
+$('signal').style.color=s==='BUY'?'#35d6a0':s==='SELL'?'#ff687d':'#eab308';
+if(s!=='WAIT'&&s!==last){setTargets(s,k);paperSignal(s,k);
+marks.push({t:k.t,p:s==='BUY'?k.l:k.h,s});
+marks=marks.slice(-600);
+$('log').textContent=`Last signal: ${s} at $${k.c.toFixed(2)} | ${new Date(k.t+15000).toLocaleTimeString()}`;
+}
+last=s;
+}
+
+let pmRound=0,pmOpen=null,pmHistory=[],pmBusy=false,pmReceived=0;
+function roundTick(){
+const now=Date.now(),round=Math.floor(now/300000)*300000;
+if(round!==pmRound){pmRound=round;pmOpen=null;pmHistory=[];pmReceived=0;for(const id of ['pmUp','pmDown','pmUpBid','pmDownBid','pmSpread'])$(id).textContent='—';$('pmStatus').textContent='Waiting for new round quote';$('pmOpen').textContent='Coinbase round open: waiting';}
+const sec=Math.max(0,Math.ceil((round+300000-now)/1000));$('pmClock').textContent=Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0');
+if(pmOpen===null&&cur&&cur.t===round&&now-round<15000){pmOpen=cur.o;$('pmOpen').textContent='Approx. Coinbase round open: '+String.fromCharCode(36)+pmOpen.toFixed(2);}
+if(pmReceived&&now-pmReceived>10000){$('pmStatus').textContent='STALE — no recent successful response';for(const id of ['pmUp','pmDown','pmUpBid','pmDownBid','pmSpread'])$(id).textContent='—';}
+}
+async function pmPoll(){
+roundTick();if(pmBusy)return;pmBusy=true;const round=pmRound;
+const slug='cpc-btc-updown-5m-'+new Date(round).toISOString().slice(0,16).replace('T','-').replace(':','')+'z';const start=performance.now();const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),5000);
+try{const response=await fetch('https://gateway.polymarket.us/v1/markets/'+slug+'/bbo',{cache:'no-store',signal:controller.signal});if(!response.ok)throw Error('HTTP '+response.status);
+const m=(await response.json()).marketData;roundTick();if(round!==pmRound)return;
+if(!m||m.marketSlug!==slug||m.state!=='MARKET_STATE_OPEN'||m.bestBid?.value==null||m.bestAsk?.value==null)throw Error('No open quote');
+const b=Number(m.bestBid.value),a=Number(m.bestAsk.value);if(!Number.isFinite(b)||!Number.isFinite(a)||b<0||a>1||b>a)throw Error('Invalid quote');
+paperQuote(b,a,round);const cents=x=>(100*x).toFixed(1)+'¢';$('pmUp').textContent=cents(a);$('pmDown').textContent=cents(1-b);$('pmUpBid').textContent='Bid '+cents(b)+' · Ask '+cents(a);$('pmDownBid').textContent='Implied bid '+cents(1-a)+' · Ask '+cents(1-b);$('pmSpread').textContent='Spread: '+cents(a-b);pmReceived=Date.now();pmHistory.push({t:pmReceived,p:(a+b)/2});$('pmStatus').textContent='REST response '+Math.round(performance.now()-start)+' ms · exchange freshness unverified';
+}catch(e){if(round===pmRound){$('pmStatus').textContent='Quote unavailable — '+e.message;for(const id of ['pmUp','pmDown','pmUpBid','pmDownBid','pmSpread'])$(id).textContent='—';}}finally{clearTimeout(timeout);pmBusy=false;}
+}
+function drawPM(){const cv=$('pmChart'),w=cv.clientWidth,h=cv.clientHeight,d=devicePixelRatio||1;if(cv.width!==Math.round(w*d)||cv.height!==Math.round(h*d)){cv.width=Math.round(w*d);cv.height=Math.round(h*d);}const g=cv.getContext('2d');g.setTransform(d,0,0,d,0,0);g.clearRect(0,0,w,h);for(let i=0;i<=4;i++){let y=10+i*(h-20)/4;g.strokeStyle='#293546';g.beginPath();g.moveTo(0,y);g.lineTo(w-35,y);g.stroke();g.fillStyle='#aab8cc';g.fillText((100-i*25)+'¢',w-32,y);}for(const down of [false,true]){g.strokeStyle=down?'#ff687d':'#35d6a0';g.beginPath();pmHistory.forEach((v,i)=>{let x=(v.t-pmRound)/300000*(w-35),y=10+(1-(down?1-v.p:v.p))*(h-20);if(i)g.lineTo(x,y);else g.moveTo(x,y);});g.stroke();}}
+setInterval(roundTick,250);setInterval(pmPoll,2000);setInterval(drawPM,250);pmPoll();
+function draw(){
+let cv=$('chart');
+let w=cv.clientWidth,h=cv.clientHeight;
+let dpr=devicePixelRatio||1;
+if(cv.width!==Math.round(w*dpr)||cv.height!==Math.round(h*dpr)){
+cv.width=Math.round(w*dpr);
+cv.height=Math.round(h*dpr);
+}
+let g=cv.getContext('2d');
+g.setTransform(dpr,0,0,dpr,0,0);
+g.clearRect(0,0,w,h);
+let a=bars.concat(cur?[cur]:[]).slice(-60);
+if(!a.length){
+g.fillStyle='#aab8cc';
+g.font='14px system-ui';
+g.fillText('Waiting for live Bitcoin trades...',15,40);
+return;
+}
+let min=Math.min(...a.map(x=>x.l));
+let max=Math.max(...a.map(x=>x.h));
+if(targetSet)for(const t of targetSet.targets){min=Math.min(min,t.price);max=Math.max(max,t.price);}
+let pad=Math.max((max-min)*.12,1);
+min-=pad;max+=pad;
+let right=w-72;
+let step=right/Math.max(a.length,20);
+let y=p=>15+(max-p)/(max-min)*(h-45);
+let x=i=>(i+.5)*step;
+g.font='10px system-ui';
+for(let i=0;i<6;i++){
+let p=min+(max-min)*i/5,Y=y(p);
+g.strokeStyle='#293546';
+g.beginPath();
+g.moveTo(0,Y);
+g.lineTo(right,Y);
+g.stroke();
+g.fillStyle='#aab8cc';
+g.fillText(p.toFixed(1),right+4,Y);
+}
+// Display-only zone consolidation; signal calculations retain original zones.
+const reference=a[a.length-1].c;
+const visible=[];
+for(const type of ['S','D']){
+const merged=[];
+for(const z of zones.filter(z=>z.type===type).sort((a,b)=>a.lo-b.lo)){
+const q=merged[merged.length-1];
+if(q&&z.lo<=q.hi){q.hi=Math.max(q.hi,z.hi);q.t=Math.min(q.t,z.t);}
+else merged.push({...z});
+}
+const distance=z=>Math.max(z.lo-reference,reference-z.hi,0);
+visible.push(...merged.filter(z=>type==='S'?z.hi>=reference:z.lo<=reference).sort((a,b)=>distance(a)-distance(b)).slice(0,2));
+}
+for(const z of visible){
+if(z.hi<min||z.lo>max)continue;
+let i=a.findIndex(b=>b.t>=z.t);if(i<0)i=0;
+const top=y(Math.min(max,z.hi)),bottom=y(Math.max(min,z.lo));
+g.fillStyle=z.type==='D'?'#20bf801a':'#ff48601a';
+g.fillRect(x(i),top,right-x(i),Math.max(2,bottom-top));
+g.strokeStyle=z.type==='D'?'#35d6a066':'#ff687d66';
+g.strokeRect(x(i),top,right-x(i),Math.max(2,bottom-top));
+g.fillStyle=z.type==='D'?'#35d6a0':'#ff687d';
+g.fillText(z.type==='D'?'DEMAND':'SUPPLY',Math.max(0,right-49),top+10);
+}
+a.forEach((b,i)=>{
+let X=x(i);
+let color=b.c>=b.o?'#35d6a0':'#ff687d';
+g.strokeStyle=g.fillStyle=color;
+g.beginPath();
+g.moveTo(X,y(b.h));
+g.lineTo(X,y(b.l));
+g.stroke();
+g.fillRect(X-step*.33,y(Math.max(b.o,b.c)),step*.66,Math.max(1,Math.abs(y(b.o)-y(b.c))));
+if(i%15===0){
+g.fillStyle='#aab8cc';
+g.fillText(new Date(b.t).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit',second:'2-digit'}),X,h-5);
+}
+});
+if(pmOpen!==null&&pmOpen>=min&&pmOpen<=max){g.strokeStyle='#eab308';g.setLineDash([5,4]);g.beginPath();g.moveTo(0,y(pmOpen));g.lineTo(right,y(pmOpen));g.stroke();g.setLineDash([]);g.fillStyle='#eab308';g.fillText('ROUND OPEN',5,y(pmOpen)-4);}
+if(targetSet)targetSet.targets.forEach((t,i)=>{const Y=y(t.price);g.strokeStyle=t.hit?'#35d6a0':'#eab308';g.setLineDash([6,4]);g.beginPath();g.moveTo(0,Y);g.lineTo(right,Y);g.stroke();g.setLineDash([]);g.fillStyle=g.strokeStyle;g.fillText('TP'+(i+1)+' '+t.price.toFixed(2)+(t.hit?' HIT':''),5,Y-5);});
+for(let m of marks.slice(-1)){
+let i=a.findIndex(b=>b.t===m.t);
+if(i<0)continue;
+g.fillStyle=m.s==='BUY'?'#35d6a0':'#ff687d';
+g.fillText(m.s==='BUY'?'BUY':'SELL',x(i),y(m.p)+(m.s==='BUY'?14:-7));
+}
+if(connected&&lastTrade&&Date.now()-lastTrade>30000)
+$('status').textContent='STALE - no recent trades';
+}
+setInterval(draw,250);
+$('bootStatus').textContent='Script started';
+connect();
+</script>
+</body>
+</html>
